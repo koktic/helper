@@ -1,9 +1,6 @@
-script_version("v1.21")
+script_version("v1.22")
 script_name("Mini Helper")
 local tag = "[Mini Helper] "
-
--- Адреса зашиты в скрипт (не редактируются в меню)
-local TG_RELAY_URL = 'https://api.wh28240.web4.maze-tech.ru/tg-relay.php'
 
 local imgui = require 'mimgui'
 local fa = require('fAwesome5')
@@ -11,7 +8,6 @@ local fa = require('fAwesome5')
 local encoding = require 'encoding'
 encoding.default = 'CP1251'
 local u8 = encoding.UTF8
--- UTF-8 helpers: detect valid UTF-8 and convert from CP1251 only when needed
 local function is_valid_utf8(s)
     if type(s) ~= 'string' then return false end
     local i = 1
@@ -49,16 +45,94 @@ local function ensure_utf8(s)
     local ok, converted = pcall(u8, s)
     return (ok and converted) or s
 end
+local MONEY_INT32_MAX = 2147483647
+local real_money
+local on_money_update
+local cached_money_for_current_server = function() return nil end
+local function money_display(v)
+    if real_money then
+        return tostring(real_money)
+    end
+    v = tonumber(v) or 0
+    if v >= MONEY_INT32_MAX then
+        local cached = cached_money_for_current_server()
+        if cached then
+            return cached
+        end
+        return tostring(MONEY_INT32_MAX) .. '+'
+    end
+    return tostring(v)
+end
 local effil = require 'effil'
 local ffi = require 'ffi'
 local ev = require 'samp.events'
+
+local function parse_money_packet(text)
+    local pos = text:find('oney', 1, true)
+    if not pos then return nil end
+    local start = text:find('%[', pos)
+    if not start then return nil end
+    local finish = text:find(']', start)
+    if not finish then return nil end
+    return text:sub(start, finish):match('%d+')
+end
+
+local arz
+
+local function download_arizona_events()
+    local dir = getWorkingDirectory() .. '\\lib\\arizona-events'
+    if not doesDirectoryExist(dir) then
+        createDirectory(dir)
+    end
+    local names = { 'init.lua', 'core.lua', 'bitstream.lua', 'subprocess.lua' }
+    local pending = 0
+    for _, name in ipairs(names) do
+        local path = dir .. '\\' .. name
+        if not doesFileExist(path) then
+            pending = pending + 1
+            pcall(downloadUrlToFile,
+                'https://raw.githubusercontent.com/koktic/helper/main/arizona-events/' .. name,
+                path, function() pending = pending - 1 end)
+        end
+    end
+    local waited = 0
+    while pending > 0 and waited < 30000 do
+        wait(100)
+        waited = waited + 100
+    end
+end
+
+local function init_arizona_events()
+    if arz then return end
+    local ok, mod = pcall(require, 'arizona-events')
+    if not ok or type(mod) ~= 'table' then
+        download_arizona_events()
+        ok, mod = pcall(require, 'arizona-events')
+    end
+    if not ok or type(mod) ~= 'table' then return end
+    arz = mod
+    function arz.onArizonaDisplay(packet)
+        if not packet or type(packet.text) ~= 'string' then return end
+        if not packet.text:find('updateMoney', 1, true) then return end
+        local value = parse_money_packet(packet.text)
+        if value then
+            real_money = value
+            if on_money_update then
+                on_money_update(value)
+            end
+        end
+    end
+end
 local new, str = imgui.new, ffi.string
 
 -- Fallback: пока библиотека не загружена — выводим в чат через sampAddChatMessage
 local notifications = {
     info = function(text, duration)
         sampAddChatMessage(u8:decode(text), -1)
-    end
+    end,
+    error = function(text, duration)
+        sampAddChatMessage(u8:decode(text), -1)
+    end,
 }
 local ntf_loaded = false
 pcall(function()
@@ -68,6 +142,22 @@ pcall(function()
         ntf_loaded = true
     end
 end)
+
+local function run_supervised(name, fn, on_fail)
+    lua_thread.create(function()
+        while true do
+            local ok, err = pcall(fn)
+            if not ok then
+                print(tag .. name .. ': ' .. tostring(err))
+                pcall(notifications.error, tag .. name .. ': сбой, перезапуск через 5 сек.', 5000)
+            end
+            if on_fail then
+                pcall(on_fail)
+            end
+            wait(5000)
+        end
+    end)
+end
 
 local tab = 1
 local WinState = new.bool()
@@ -137,15 +227,12 @@ local settings = ini.load({
     },
 	color_chat = {1, 0, 0, 1},
 	color_chat_fam = {0.32, 0.53, 0.94, 1},
-    dop = {
-        castom_dl = 'dl',
-    },
+    dop = {},
 }, 'MiniHelper.ini')
 
 -- Защита от краша при старом INI без секций
-if not settings.dop or not settings.dop.castom_dl then
-    settings.dop = settings.dop or {}
-    settings.dop.castom_dl = settings.dop.castom_dl or 'dl'
+if not settings.dop then
+    settings.dop = {}
 end
 if not settings.vkontakte then
     settings.vkontakte = { vk_chat_id = '', vk_group_id = '', vk_token = '', vk_active = false, vk_fam = false, vk_al = false, vk_fas = false, vk_cr = false, vk_ab = false, vk_rab = false, vk_pay = false, vk_upom = false, vk_arenda = false }
@@ -181,8 +268,23 @@ if not settings.color_chat or type(settings.color_chat) ~= 'table' or #settings.
     settings.color_chat = { 1, 0, 0, 1 }
 end
 
---- Прокси TG: http://user:pass@host:port для ssl.https (строка tg_proxy — только совместимость со старым INI)
---- Режим «Сервер» (релей) и кастомный прокси не смешиваем — при включённом сервере локальный прокси для TG не используется.
+cached_money_for_current_server = function()
+    local stored = settings.dop.last_money
+    if type(stored) ~= 'string' or not stored:match('^%d+$') then
+        return nil
+    end
+    local server = sampGetCurrentServerAddress and (sampGetCurrentServerAddress() or '') or ''
+    if server == '' or settings.dop.last_money_server ~= server then
+        return nil
+    end
+    return stored
+end
+on_money_update = function(v)
+    settings.dop.last_money = tostring(v)
+    settings.dop.last_money_server = sampGetCurrentServerAddress and (sampGetCurrentServerAddress() or '') or ''
+    ini.save(settings, 'MiniHelper.ini')
+end
+
 local function getTelegramProxyUrl()
     local tg = settings.telegram
     if not tg then
@@ -243,6 +345,8 @@ local telegram_upom = new.bool(settings.telegram.tg_upom)
 local telegram_use_proxy = new.bool(settings.telegram.tg_use_proxy == true)
 local telegram_use_server = new.bool(settings.telegram.tg_use_server_config == true)
 local updateid
+local tg_boot_webhook_cleared = false
+local tg_relay_html_log_at = 0
 
 local function fill_imgui_char_buf(buf, maxlen, text)
     text = tostring(text or '')
@@ -295,10 +399,6 @@ local sounds = {
         file_name = 'sound.mp3',
     },
 	{
-        url = 'https://raw.githubusercontent.com/koktic/helper/refs/heads/main/items_num.lua',
-        file_name = 'items_num.lua',
-    },
-	{
 		url = 'https://dl.dropboxusercontent.com/s/zgfq5juurf7yvru/fAwesome5.ttf',
 		file_name = 'fAwesome5.ttf',
 	},
@@ -310,7 +410,10 @@ imgui.OnInitialize(function()
     local glyph_ranges = imgui.GetIO().Fonts:GetGlyphRangesCyrillic()
     local iconRanges = imgui.new.ImWchar[3](fa.min_range, fa.max_range, 0)
     imgui.GetIO().Fonts:AddFontFromFileTTF('Arial.ttf', 14.0, nil, glyph_ranges)
-    imgui.GetIO().Fonts:AddFontFromFileTTF('moonloader/MiniHelper/fAwesome5.ttf', 17.0, config, iconRanges)
+    local icon_font = getWorkingDirectory() .. '\\MiniHelper\\fAwesome5.ttf'
+    if doesFileExist(icon_font) then
+        imgui.GetIO().Fonts:AddFontFromFileTTF(icon_font, 17.0, config, iconRanges)
+    end
 
 end)
 
@@ -332,7 +435,7 @@ local function telegramLog(msg, is_error)
 end
 
 function requestRunner()
-    return effil.thread(function(u, a, proxy)
+    return effil.thread(function(u, a, proxy, fallback_direct)
         local https = require 'ssl.https'
         local ltn12 = require 'ltn12'
         local socket = require 'socket'
@@ -478,14 +581,15 @@ function requestRunner()
             end
 
             local function apply_telegram_api_check(body)
-                if body ~= '' and body:sub(1, 1) == '{' then
-                    local ok_j, data = pcall(decodeJson, body)
-                    if ok_j and type(data) == 'table' and data.ok == false then
-                        error(tostring(data.description or data.error or data.error_code or 'Telegram API: ok=false'))
-                    elseif not ok_j and (body:find('"ok"%s*:%s*false') or body:find('"ok":false')) then
-                        local desc = body:match('"description"%s*:%s*"([^"]*)"')
-                        error(desc or 'Telegram API: ok=false')
-                    end
+                if type(body) ~= 'string' or body == '' then return body end
+                local lead = body:match('^%s*(%S)') or ''
+                if lead ~= '{' then return body end
+                local ok_j, data = pcall(decodeJson, body)
+                if ok_j and type(data) == 'table' and data.ok == false then
+                    error(tostring(data.description or data.error or data.error_code or 'Telegram API: ok=false'))
+                elseif not ok_j and (body:find('"ok"%s*:%s*false') or body:find('"ok":false')) then
+                    local desc = body:match('"description"%s*:%s*"([^"]*)"')
+                    error(desc or 'Telegram API: ok=false')
                 end
                 return body
             end
@@ -502,47 +606,89 @@ function requestRunner()
                 return body
             end
 
-            local max_https = 4
-            for attempt = 1, max_https do
-                local chunks = {}
-                local req = {
-                    url = u,
-                    sink = ltn12.sink.table(chunks),
-                }
-                if a and a ~= '' then
-                    req.method = 'POST'
-                    req.source = ltn12.source.string(a)
-                    req.headers = req.headers or {}
-                    if a:sub(1, 1) == '{' then
-                        req.headers['content-type'] = 'application/json; charset=utf-8'
-                    else
-                        req.headers['content-type'] = 'application/x-www-form-urlencoded'
-                    end
-                    req.headers['content-length'] = tostring(#a)
-                end
-                local res, code, headers, status = https.request(req)
-                body = table.concat(chunks)
-                if res then
-                    if type(code) == 'number' and code >= 400 then
-                        local tail = (body ~= '' and body:sub(1, 500)) or ''
-                        if tail ~= '' then
-                            tail = ' | ' .. tail
-                        end
-                        error('HTTP ' .. tostring(code) .. ' ' .. tostring(status or '') .. tail)
-                    end
-                    apply_telegram_api_check(body)
-                    return body
-                end
-                local err = tostring(code or 'https.request failed')
-                local el = err:lower()
-                local transient = el:find('closed', 1, true) or el:find('timeout', 1, true)
-                    or el:find('reset', 1, true) or el:find('broken pipe', 1, true)
-                    or el:find('want read', 1, true) or el:find('want write', 1, true)
-                if not transient or attempt == max_https then
-                    error(err .. (body ~= '' and (' | ' .. body:sub(1, 400)) or ''))
-                end
-                socket.sleep(0.2 * attempt)
+            local max_https = 6
+            -- Сначала прямой api.telegram.org (как длинный sendMessage), потом relay — иначе relay с 200 и HTML
+            -- «успешно» завершает запрос и ответ никогда не доходит до JSON.
+            local routes = {}
+            if type(fallback_direct) == 'string' and fallback_direct ~= ''
+                and fallback_direct:find('^https://api%.telegram%.org/') then
+                routes[#routes + 1] = { fallback_direct, '' }
+                routes[#routes + 1] = { u, a }
+            else
+                routes[#routes + 1] = { u, a }
             end
+            local last_fail = 'https request failed'
+            for ri = 1, #routes do
+                local ru, ra = routes[ri][1], routes[ri][2]
+                for attempt = 1, max_https do
+                    local chunks = {}
+                    local poll_sec = tonumber(ru:match('[?&]timeout=(%d+)')) or 0
+                    -- LuaSocket: timeout в секундах (long poll Telegram = timeout + запас)
+                    local read_to = (poll_sec > 0) and math.min(220, math.max(85, poll_sec + 55)) or 95
+                    if ru:find('google%.com', 1, false) then
+                        read_to = math.max(read_to, 140)
+                    end
+                    local req = {
+                        url = ru,
+                        sink = ltn12.sink.table(chunks),
+                        timeout = read_to,
+                    }
+                    if ra and ra ~= '' then
+                        req.method = 'POST'
+                        req.source = ltn12.source.string(ra)
+                        req.headers = req.headers or {}
+                        if ra:sub(1, 1) == '{' then
+                            req.headers['content-type'] = 'application/json; charset=utf-8'
+                        else
+                            req.headers['content-type'] = 'application/x-www-form-urlencoded'
+                        end
+                        req.headers['content-length'] = tostring(#ra)
+                    end
+                    local res, code, headers, status = https.request(req)
+                    body = table.concat(chunks)
+                    if res then
+                        if type(code) == 'number' and code >= 400 then
+                            if #routes > 1 and ri < #routes
+                                and (code == 405 or code == 404 or code == 413) then
+                                last_fail = 'HTTP ' .. tostring(code) .. ' ' .. tostring(status or '')
+                                break
+                            end
+                            local tail = (body ~= '' and body:sub(1, 500)) or ''
+                            if tail ~= '' then
+                                tail = ' | ' .. tail
+                            end
+                            error('HTTP ' .. tostring(code) .. ' ' .. tostring(status or '') .. tail)
+                        end
+                        local lead = (body or ''):match('^%s*(%S)') or ''
+                        if lead ~= '{' and #routes > 1 and ri < #routes then
+                            last_fail = 'non-JSON (relay/HTML?)'
+                            break
+                        end
+                        apply_telegram_api_check(body)
+                        return body
+                    end
+                    local err = tostring(code or 'https.request failed')
+                    last_fail = err
+                    local el = err:lower()
+                    -- Сразу на прямой api.telegram.org: TLS к Google, таймауты relay/UrlFetch
+                    local use_fallback_route = (#routes > 1 and ri < #routes)
+                        and (el:find('wrong version', 1, true) or el:find('ssl routines', 1, true)
+                        or el:find('tlsv1 alert', 1, true) or el:find('certificate', 1, true)
+                        or el:find('handshake', 1, true) or el:find('timeout', 1, true)
+                        or el:find('timed out', 1, true) or el:find('operation was canceled', 1, true))
+                    if use_fallback_route then
+                        break
+                    end
+                    local transient = el:find('closed', 1, true) or el:find('timeout', 1, true)
+                        or el:find('reset', 1, true) or el:find('broken pipe', 1, true)
+                        or el:find('want read', 1, true) or el:find('want write', 1, true)
+                    if not transient or attempt == max_https then
+                        error(err .. (body ~= '' and (' | ' .. body:sub(1, 400)) or ''))
+                    end
+                    socket.sleep(0.2 * attempt)
+                end
+            end
+            error(last_fail)
         end)
         if ok then
             return {true, result}
@@ -552,8 +698,12 @@ function requestRunner()
     end)
 end
 
-function threadHandle(runner, url, args, resolve, reject, proxy)
-	local t = runner(url, args, proxy)
+function threadHandle(runner, url, args, resolve, reject, proxy, fallback_direct)
+	local launched, t = pcall(runner, url, args, proxy, fallback_direct)
+	if not launched or not t then
+		reject(tostring(t))
+		return
+	end
 	local r = t:get(0)
 	while not r do
 		r = t:get(0)
@@ -578,13 +728,13 @@ function async_http_request(url, args, resolve, reject)
             print(tag .. '[TG] ' .. tostring(err))
         end
     end
-    local req_url, req_args = apply_telegram_site_relay(url, args)
+    local req_url, req_args, fb = apply_telegram_site_relay(url, args)
     local proxy = getTelegramProxyUrl()
-    if get_telegram_site_relay_url() ~= '' then
+    if not req_url:find('^https://api%.telegram%.org/', 1) and get_telegram_site_relay_url() ~= '' then
         proxy = ''
     end
     lua_thread.create(function()
-        threadHandle(runner, req_url, req_args, resolve, reject, proxy)
+        threadHandle(runner, req_url, req_args, resolve, reject, proxy, fb)
     end)
 end
 
@@ -621,24 +771,163 @@ end
 
 function apply_telegram_site_relay(direct_url, orig_args)
     if type(direct_url) ~= 'string' or not direct_url:find('^https://api%.telegram%.org/') then
-        return direct_url, orig_args
+        return direct_url, orig_args, nil
     end
-    if get_telegram_site_relay_url() == '' then return direct_url, orig_args end
-    return get_telegram_site_relay_url(), '{"hex":"' .. hex_encode_url_for_relay(direct_url) .. '"}'
+    local relay = get_telegram_site_relay_url()
+    if relay == '' then
+        -- Без «Сервер» раньше был только прямой api.telegram.org → при TLS «wrong version number» не было второго маршрута.
+        -- Зашитый TG_RELAY_URL (GAS) используем так же, как при включённом сервере: прямой первый, hex GET/POST второй.
+        local bin = type(TG_RELAY_URL) == 'string' and TG_RELAY_URL or ''
+        if bin:find('^https://') and (bin:find('script%.google%.com', 1, false) or bin:find('googleusercontent%.com', 1, false)) then
+            local hex0 = hex_encode_url_for_relay(direct_url)
+            local sep0 = bin:find('%?') and '&' or '?'
+            local get_u0 = bin .. sep0 .. 'hex=' .. hex0
+            if #get_u0 <= 1800 then
+                return get_u0, '', direct_url
+            end
+            return bin, '{"hex":"' .. hex0 .. '"}', direct_url
+        end
+        return direct_url, orig_args, nil
+    end
+    local hex = hex_encode_url_for_relay(direct_url)
+    -- Google Web App: короткий URL — GET ?hex=... ; длинный — POST JSON {"hex":"..."} (см. MiniHelper/tg_relay_google_apps_script.gs).
+    local is_google = relay:find('script%.google%.com', 1, false) or relay:find('googleusercontent%.com', 1, false)
+    if is_google then
+        -- Один контракт hex для getUpdates и sendMessage; при 405 на POST клиент уходит на прямой api.telegram.org.
+        local sep = relay:find('%?') and '&' or '?'
+        local get_url = relay .. sep .. 'hex=' .. hex
+        if #get_url <= 1800 then
+            return get_url, '', direct_url
+        end
+        return relay, '{"hex":"' .. hex .. '"}', direct_url
+    end
+    return relay, '{"hex":"' .. hex .. '"}', nil
 end
 
 local items_names = {}
-local function loadItemsData()
-    local path = getWorkingDirectory() .. "\\MiniHelper\\items_num.lua"
-    if doesFileExist(path) then
-        local chunk, err = loadfile(path)
-        if chunk then
-            local ok, data = pcall(chunk)
-            if ok and data and type(data) == "table" then
-                items_names = data
-                return
+
+local function read_items_archive()
+    local f = io.open(getWorkingDirectory() .. '\\..\\arizona\\items.zip', 'rb')
+    if not f then return nil end
+    local function u16(s, o)
+        local a, b = s:byte(o, o + 1)
+        if a then return a + b * 256 end
+    end
+    local function u32(s, o)
+        local a, b, c, d = s:byte(o, o + 3)
+        if a then return a + b * 256 + c * 65536 + d * 16777216 end
+    end
+    local ok, data = pcall(function()
+        local size = f:seek('end')
+        local tail_len = math.min(size, 65557)
+        f:seek('set', size - tail_len)
+        local tail = f:read(tail_len)
+        local eocd, from = nil, 1
+        while true do
+            local at = tail:find('PK\5\6', from, true)
+            if not at then break end
+            eocd, from = at, at + 1
+        end
+        if not eocd or #tail - eocd < 21 then return nil end
+        local count = u16(tail, eocd + 10)
+        local dir_size = u32(tail, eocd + 12)
+        local dir_off = u32(tail, eocd + 16)
+        if not count or not dir_size or not dir_off or dir_off + dir_size > size then return nil end
+        f:seek('set', dir_off)
+        local dir = f:read(dir_size)
+        if not dir or #dir ~= dir_size then return nil end
+        local at = 1
+        for _ = 1, count do
+            if dir:sub(at, at + 3) ~= 'PK\1\2' or #dir - at < 45 then return nil end
+            local name_len = u16(dir, at + 28)
+            local extra_len = u16(dir, at + 30)
+            local comment_len = u16(dir, at + 32)
+            local name = dir:sub(at + 46, at + 45 + name_len)
+            if name == 'items.bin' and u16(dir, at + 10) == 0 then
+                local local_off = u32(dir, at + 42)
+                local comp_size = u32(dir, at + 20)
+                if not local_off or not comp_size or comp_size > 67108864 then return nil end
+                f:seek('set', local_off)
+                local header = f:read(30)
+                if not header or header:sub(1, 4) ~= 'PK\3\4' then return nil end
+                f:seek('set', local_off + 30 + u16(header, 27) + u16(header, 29))
+                return f:read(comp_size)
+            end
+            at = at + 46 + name_len + extra_len + comment_len
+        end
+        return nil
+    end)
+    f:close()
+    if not ok or type(data) ~= 'string' then return nil end
+    return data
+end
+
+local function parse_items_bin(data)
+    if type(data) ~= 'string' or data:sub(1, 4) ~= 'ITM2' then return nil end
+    local pos, size = 5, #data
+    local function need(n)
+        if pos + n - 1 > size then error('items.bin: eof') end
+    end
+    local function u8()
+        need(1)
+        local v = data:byte(pos)
+        pos = pos + 1
+        return v
+    end
+    local function u16()
+        need(2)
+        local a, b = data:byte(pos, pos + 1)
+        pos = pos + 2
+        return a + b * 256
+    end
+    local function u32()
+        need(4)
+        local a, b, c, d = data:byte(pos, pos + 3)
+        pos = pos + 4
+        return a + b * 256 + c * 65536 + d * 16777216
+    end
+    local function skip(n)
+        need(n)
+        pos = pos + n
+    end
+    local function str16()
+        local len = u16()
+        need(len)
+        local s = data:sub(pos, pos + len - 1)
+        pos = pos + len
+        return s
+    end
+    local ok, items = pcall(function()
+        for _ = 1, u8() do
+            skip(u8())
+        end
+        local count = u16()
+        u16()
+        local result = {}
+        for _ = 1, count do
+            local id = u16()
+            u16()
+            result[id] = str16()
+            str16()
+            skip(5)
+            u32()
+            skip(4)
+            skip(u16())
+            skip(4)
+            for _ = 1, 3 do
+                skip(u8() * 2)
             end
         end
+        return result
+    end)
+    if not ok then return nil end
+    return items
+end
+
+local function loadItemsData()
+    local from_game = parse_items_bin(read_items_archive())
+    if from_game and next(from_game) then
+        items_names = from_game
     end
 end
 
@@ -666,7 +955,8 @@ function sendTelegramNotification(msg, keyboard)
     msg = u8(msg)
     msg = replaceItemCodes(msg)
     msg = msg:gsub('{......}', '')
-    msg = encodeUrl(msg, true)
+    -- %XX по байтам UTF-8 (ASCII URL) — иначе relay в Google ломает сырой UTF-8 в query
+    msg = url_encode_form_component(msg)
     
     local reply_markup = keyboard or '{"keyboard": [["👤 Статистика"], ["💬 | Семейный чат", "📝 Команды"]] , "resize_keyboard": true}'
     local reply_markup_enc = url_encode_form_component(reply_markup)
@@ -689,7 +979,7 @@ local function sendTelegramMessageTo(chat_id, msg, keyboard)
     msg = u8(msg)
     msg = replaceItemCodes(msg)
     msg = msg:gsub('{......}', '')
-    msg = encodeUrl(msg, true)
+    msg = url_encode_form_component(msg)
 
     local reply_markup = keyboard or '{"remove_keyboard": true}'
     local reply_markup_enc = url_encode_form_component(reply_markup)
@@ -701,13 +991,33 @@ local function sendTelegramMessageTo(chat_id, msg, keyboard)
     end)
 end
 
--- TG: как в Cerberus (1) — только чат из настроек (chat_id = id ЛС с ботом)
+-- TG: одинаковый ключ для chat.id из JSON и строки из ini (число / строка / пробелы)
+local function tg_chat_id_key(v)
+    local s = tostring(v or ''):gsub('%s+', '')
+    local n = tonumber(s)
+    if n then
+        return tostring(math.floor(n + 0.5))
+    end
+    return s
+end
+
+-- /help@MyBot → /help (в группах и при выборе команды из меню Telegram так шлёт)
+local function tg_normalize_command_text(raw)
+    if type(raw) ~= 'string' then return '' end
+    local t = raw:match('^%s*(.-)%s*$') or raw
+    if t:sub(1, 1) == '/' then
+        t = t:gsub('^(/[^%s@]+)@[A-Za-z0-9_]+', '%1')
+    end
+    return t
+end
+
+-- TG: только чат из настроек (chat_id = твой id в ЛС с ботом; в группе — id группы)
 local function isAuthorizedTelegramUser(msg)
     if not msg or not msg.chat then
         return false
     end
-    local cid = msg.chat and tostring(msg.chat.id):gsub('%s+', '') or ''
-    local want = tostring(settings.telegram.chat_id or ''):gsub('%s+', '')
+    local cid = tg_chat_id_key(msg.chat.id)
+    local want = tg_chat_id_key(settings.telegram and settings.telegram.chat_id)
     if cid == '' or want == '' or cid ~= want then
         return false
     end
@@ -715,22 +1025,56 @@ local function isAuthorizedTelegramUser(msg)
 end
 
 function get_telegram_updates()
-    while not updateid do wait(1) end
-    local runner = requestRunner()
+    -- getLastUpdate идёт в отдельном потоке с таймаутом HTTP до ~140 с (relay Google);
+    -- раньше ждали только 40 с → ложное «не ответил» и старт опроса пока запрос ещё висит.
+    local wait_init = 0
+    local wait_max = 3400
+    while updateid == nil and wait_init < wait_max do
+        wait(50)
+        wait_init = wait_init + 1
+    end
+    if updateid == nil then
+        updateid = 0
+        print(tag .. u8:decode'[TG] getLastUpdate не ответил вовремя — старт опроса с offset=1')
+    end
+    -- Снять webhook до первого getUpdates (иначе опрос пустой). Синхронно — async не успевал до опроса.
+    if not tg_boot_webhook_cleared and settings.telegram and settings.telegram.tg_active then
+        tg_boot_webhook_cleared = true
+        local tw = tostring(settings.telegram.token or ''):gsub('%s+', '')
+        if tw ~= '' then
+            local du, da, dfb = apply_telegram_site_relay('https://api.telegram.org/bot' .. tw .. '/deleteWebhook', '')
+            local px = getTelegramProxyUrl()
+            if not du:find('^https://api%.telegram%.org/', 1) and get_telegram_site_relay_url() ~= '' then
+                px = ''
+            end
+            local runner_dw = requestRunner()
+            threadHandle(runner_dw, du, da, function() end, function(e)
+                print(tag .. u8:decode'[TG] deleteWebhook: ' .. tostring(e))
+            end, px, dfb)
+        end
+    end
     local reject = function(err)
-        print(tag .. '[TG] getUpdates: ' .. tostring(err))
+        print(tag .. u8:decode'[TG] getUpdates: ' .. tostring(err))
     end
     local args = ''
     while true do
-        local offset = (updateid and (updateid + 1)) or 1
+        -- Новый effil.thread на каждый long poll: повторный вызов после cancel() одного runner ломает опрос.
+        local runner = requestRunner()
+        local offset = (updateid ~= nil) and (updateid + 1) or 1
         local tok_gu = tostring(settings.telegram.token or ''):gsub('%s+', '')
-        local url = 'https://api.telegram.org/bot'..tok_gu..'/getUpdates?offset='..tostring(offset)..'&timeout=25'
-        local req_url, req_args = apply_telegram_site_relay(url, args)
-        local proxy = getTelegramProxyUrl()
-        if get_telegram_site_relay_url() ~= '' then
-            proxy = ''
+        if tok_gu == '' then
+            wait(500)
+        else
+            -- Через relay (GET hex или POST hex) короткий long poll снижает нагрузку на UrlFetch.
+            local poll = (get_telegram_site_relay_url() ~= '' and 4) or 25
+            local url = 'https://api.telegram.org/bot'..tok_gu..'/getUpdates?offset='..tostring(offset)..'&timeout='..tostring(poll)
+            local req_url, req_args, fb = apply_telegram_site_relay(url, args)
+            local proxy = getTelegramProxyUrl()
+            if not req_url:find('^https://api%.telegram%.org/', 1) and get_telegram_site_relay_url() ~= '' then
+                proxy = ''
+            end
+            threadHandle(runner, req_url, req_args, processing_telegram_messages, reject, proxy, fb)
         end
-        threadHandle(runner, req_url, req_args, processing_telegram_messages, reject, proxy)
         wait(0)
     end
 end
@@ -740,48 +1084,80 @@ local bot_state = "main"
 function processing_telegram_messages(result, arg)
     if not result or result == '' then return end
     local ok_decode, proc_table = pcall(decodeJson, result)
-    if not ok_decode or not proc_table or not proc_table.ok or not proc_table.result then return end
-    local Id = select(2, sampGetPlayerIdByCharHandle(PLAYER_PED))
-    local Money = getPlayerMoney()
-    local Name = sampGetPlayerNickname(Id)
-    local ping = sampGetPlayerPing(Id)
-    local Lvl = sampGetPlayerScore(Id)
-    local connect = sampGetGamestate()
-    for i = 1, #proc_table.result do
-        local res_table = proc_table.result[i]
+    local list = ok_decode and type(proc_table) == 'table' and proc_table.result or nil
+    if not ok_decode or type(proc_table) ~= 'table' or proc_table.ok == false or list == nil then
+        if get_telegram_site_relay_url() ~= '' and type(result) == 'string' then
+            local head = result:match('^%s*(%S)') or ''
+            if head ~= '{' then
+                local t = os.clock()
+                if t - tg_relay_html_log_at >= 12 then
+                    tg_relay_html_log_at = t
+                    print(tag .. u8:decode'[TG] getUpdates: не JSON (редирект Google / relay). Проверьте обновлённый Cerberus.lua с follow POST.')
+                end
+            end
+        end
+        return
+    end
+    local batch = {}
+    if type(list) == 'table' then
+        for _, rt in pairs(list) do
+            if type(rt) == 'table' and rt.update_id then
+                batch[#batch + 1] = rt
+            end
+        end
+        table.sort(batch, function(a, b)
+            return (tonumber(a.update_id) or 0) < (tonumber(b.update_id) or 0)
+        end)
+    end
+    for i = 1, #batch do
+        local res_table = batch[i]
         if res_table and res_table.update_id then
             updateid = res_table.update_id
-            local msg = res_table.message
+            local msg = res_table.message or res_table.edited_message
             if not msg or not msg.text then goto continue end
             if not isAuthorizedTelegramUser(msg) then
+                if type(msg.text) == 'string' and msg.text:find('^/') then
+                    print(tag .. u8:decode'[TG] команда отклонена: chat_id=' .. tostring(msg.chat and msg.chat.id) .. u8:decode' в настройках=' .. tostring(settings.telegram and settings.telegram.chat_id) .. u8:decode' (должны совпадать)')
+                end
                 goto continue
             end
-            local message_from_user = msg.text
-            local text = (message_from_user) .. ' '
+            local message_from_user = tg_normalize_command_text(msg.text)
+            local text = message_from_user .. ' '
+            local function samp_ingame()
+                return isSampAvailable() and sampGetGamestate() == 3
+            end
+            local function tg_need_game()
+                sendTelegramNotification(u8:decode'Сначала зайдите в игру и заспавньтесь — команда доступна только в мире.')
+            end
 							if bot_state == "main" then
 								if text:match('Test') then
 									sendTelegramNotification('Бот Работает!')
 								elseif text:match('^/help') or text:match('^📝 Команды') then
 									sendTelegramNotification(u8:decode'Мои команды:\n/fam {text} - писать в чат семьи\n/al {text} - писать в чат альянса\n/rb {text} - писать в НРП чат фракции\n/pcoff - выключить пк через 15 секунд\n/m - отправить сообщение в чат') 	
 								elseif text:match('^/rb') then
+									if not samp_ingame() then tg_need_game() else
 									local arg = text:gsub(u8:decode'/rb ','/rb ',1)
-									sampSendChat(u8:decode(arg))
+									sampSendChat(u8:decode(arg)) end
 								elseif text:match('^/fam') then
+									if not samp_ingame() then tg_need_game() else
 									local arg = text:gsub('/fam ','/fam ',1)
-									sampSendChat(u8:decode(arg))
+									sampSendChat(u8:decode(arg)) end
 								elseif text:match('^💬 | Семейный чат') then
 									bot_state = "fam"
 									sendTelegramNotification(u8:decode"Введите сообщение:", '{"keyboard": [["❌Отмена"]], "resize_keyboard": true}')
 								elseif text:match('^/al') then
+									if not samp_ingame() then tg_need_game() else
 									local arg = text:gsub('/al ','/al ',1)
-									sampSendChat(u8:decode(arg))	
+									sampSendChat(u8:decode(arg)) end
 								elseif text:match('^/m') then
+									if not samp_ingame() then tg_need_game() else
 									local arg = text:gsub('/m ','',1)
-									sampSendChat(u8:decode(arg))
+									sampSendChat(u8:decode(arg)) end
 								elseif text:match('^/pcoff') then
 									sendTelegramNotification(u8:decode(tag ..'Ваш ПК будет выключен через 15 секунд'))
 									os.execute('shutdown -s /f /t 15')  
 								elseif text:match('^/stats') or text:match('^👤 Статистика') then
+								    local connect = isSampAvailable() and sampGetGamestate() or 0
 								    local stateText = "Неизвестно"
                                     if connect == 0 then stateText = "🔴Нет состояния"
                                     elseif connect == 1 then stateText = "🔄Ожидание подключения"
@@ -789,6 +1165,17 @@ function processing_telegram_messages(result, arg)
                                     elseif connect == 3 then stateText = "🟢В игре"
                                     elseif connect == 4 then stateText = "🔄Переподключение"
                                     elseif connect == 5 then stateText = "🔴Отключен" end
+                                    local Name, Money, ping, Id, Lvl = '—', '—', '—', '—', '—'
+                                    if samp_ingame() then
+                                        local pid = select(2, sampGetPlayerIdByCharHandle(PLAYER_PED))
+                                        if pid and pid >= 0 then
+                                            Id = tostring(pid)
+                                            Name = tostring(sampGetPlayerNickname(pid) or '—')
+                                            Money = money_display(getPlayerMoney())
+                                            ping = tostring(sampGetPlayerPing(pid))
+                                            Lvl = tostring(sampGetPlayerScore(pid))
+                                        end
+                                    end
 									sendTelegramNotification(u8:decode(separator('Ник: '..Name..'\nДеньги: $'..Money..'\nПинг: '..ping..'\nИд: '..Id..'\nУровень: '..Lvl..'\n\nСтатус игры: '..stateText..'\n')))
                                 else
                                     sendTelegramNotification(u8:decode'Неизвестная команда!')
@@ -797,6 +1184,9 @@ function processing_telegram_messages(result, arg)
                                 if text:match('^❌Отмена') then
                                     bot_state = "main"
                                     sendTelegramNotification(u8:decode'Возврат в главное меню')
+                                elseif not samp_ingame() then
+                                    tg_need_game()
+                                    bot_state = "main"
                                 else
                                     sampSendChat(u8:decode('/fam ' .. text))
                                     sendTelegramNotification(u8:decode'Сообщение отправлено!')
@@ -810,24 +1200,27 @@ end
 
 function getLastUpdate()
     local tok_gl = tostring(settings.telegram.token or ''):gsub('%s+', '')
-    async_http_request('https://api.telegram.org/bot'..tok_gl..'/getUpdates?offset=-1&limit=1', '', function(result)
+    -- offset=-1&limit=1 — последний апдейт в очереди; не ставим его же как «уже обработанный»,
+    -- иначе следующий getUpdates с offset=updateid+1 этот апдейт навсегда пропускает (/help и т.д.).
+    async_http_request('https://api.telegram.org/bot'..tok_gl..'/getUpdates?offset=-1&limit=1&timeout=0', '', function(result)
         if result then
             local ok_j, proc_table = pcall(decodeJson, result)
             if ok_j and proc_table and proc_table.ok then
                 if proc_table.result and #proc_table.result > 0 then
-                    updateid = proc_table.result[#proc_table.result].update_id
+                    local uid = proc_table.result[#proc_table.result].update_id
+                    updateid = math.max(0, (tonumber(uid) or 1) - 1)
                 else
-                    updateid = 1
+                    updateid = 0
                 end
             else
-                updateid = 1
+                updateid = 0
             end
         else
-            updateid = 1
+            updateid = 0
         end
     end, function(err)
-        print(tag .. '[TG] getLastUpdate: ' .. tostring(err))
-        updateid = 1
+        print(tag .. u8:decode'[TG] getLastUpdate: ' .. tostring(err))
+        updateid = 0
     end)
 end
 -- ДЛЯ РАБОТЫ С ВК
@@ -844,7 +1237,11 @@ function requestRunner1()
 end
 
 function threadHandle1(runner, url, args, resolve, reject)
-	local t = runner(url, args)
+	local launched, t = pcall(runner, url, args)
+	if not launched or not t then
+		reject(tostring(t))
+		return
+	end
 	local r = t:get(0)
 	while not r do
 		r = t:get(0)
@@ -1053,8 +1450,11 @@ function initVK()
             vk_server = data.response.server
             vk_key = data.response.key
             vk_ts = tostring(data.response.ts)
-            lua_thread.create(get_vkontakte_updates)
             lua_thread.create(vk_process_pending_messages)
+            run_supervised('VK', get_vkontakte_updates, function()
+                vk_server, vk_key, vk_ts = nil, nil, nil
+                getLongPollServerVK()
+            end)
         else
             if data and data.error then
                 local errmsg = data.error.error_msg or tostring(data.error)
@@ -1107,7 +1507,7 @@ function processing_vkontakte_messages(message)
     if not isSampAvailable() then return end
     local _, Id = sampGetPlayerIdByCharHandle(PLAYER_PED)
     if not Id then return end
-    local Money = getPlayerMoney()
+    local Money = money_display(getPlayerMoney())
     local Name = sampGetPlayerNickname(Id)
     local ping = sampGetPlayerPing(Id)
     local Lvl = sampGetPlayerScore(Id)
@@ -1161,9 +1561,9 @@ end
 
 function get_vkontakte_updates()
     while not vk_server or not vk_key or not vk_ts do wait(1) end
-    local runner = requestRunner1()
 
     while true do
+        local runner = requestRunner1()
         local host = (vk_server and vk_server:match('^https?://')) and vk_server or ('https://' .. tostring(vk_server))
         local url = host .. (host:find('?') and '&' or '?') .. 'act=a_check&key=' .. vk_key .. '&ts=' .. vk_ts .. '&wait=3'
         threadHandle1(runner, url, '', function(result)
@@ -1220,7 +1620,9 @@ end
 
 -- События сервера
 function ev.onServerMessage(color, text)
-	local Money = getPlayerMoney()
+	text = text:gsub(':[Cc][Aa][Ss][Hh]:', '$')
+	text = text:gsub('^%[%d+%]%s*', '')
+	local Money = money_display(getPlayerMoney())
 	local Id = select(2, sampGetPlayerIdByCharHandle(PLAYER_PED))
 	local Name = sampGetPlayerNickname(Id)
 	if settings.telegram.tg_upom then
@@ -1260,7 +1662,7 @@ function ev.onServerMessage(color, text)
 		end
 	end
 	if settings.main.cr_sound then
-		if text:find(u8:decode'^Вы купили (.*) %(%d шт.%) у игрока (%w+_%w+) за $(.*)') then
+		if text:find(u8:decode'^Вы купили (.*) %((%d+) шт.%) у игрока (%w+_%w+) за $(.*)') then
 			playRandomSound()
 		elseif text:match(u8:decode'^(%w+_%w+) купил у вас (.+), вы получили $(.*) от продажи') then
 			playRandomSound()
@@ -1339,12 +1741,12 @@ function ev.onServerMessage(color, text)
 	end
 	if settings.telegram.tg_cr then
 		if text:find(u8:decode'^Вы купили (.*) %((%d+) шт.%) у игрока (%w+_%w+) за $(.*)') then
-		local item,kolvo,nick,summa = text:match(u8:decode'Вы купили (.*) %((%d+) шт.%) у игрока (%w+_%w+) за $(.*)')
+		local item,kolvo,nick,summa = text:match(u8:decode'^Вы купили (.*) %((%d+) шт.%) у игрока (%w+_%w+) за $(.*)')
 			if item and kolvo and nick and summa then
 				sendTelegramNotification(separator(string.format(u8:decode'[ЦР] %s продал %s (%s шт.) за $%s \nВаш баланс: $%s' , nick, item, kolvo, summa, Money)))
 			end	
 		elseif text:match(u8:decode'^(%w+_%w+) купил у вас (.+), вы получили $(.*) от продажи') then
-		local nick,item,summa = text:match(u8:decode'(%w+_%w+) купил у вас (.+), вы получили $(.*) от продажи')
+		local nick,item,summa = text:match(u8:decode'^(%w+_%w+) купил у вас (.+), вы получили $(.*) от продажи')
 			if nick and item and summa then
 				sendTelegramNotification(separator(string.format(u8:decode'[ЦР] %s купил %s за $%s \nВаш баланс: $%s' , nick, item, summa, Money)))
 			end
@@ -1352,12 +1754,12 @@ function ev.onServerMessage(color, text)
 	end
 	if settings.vkontakte.vk_cr then
 		if text:find(u8:decode'^Вы купили (.*) %((%d+) шт.%) у игрока (%w+_%w+) за $(.*)') then
-		local item,kolvo,nick,summa = text:match(u8:decode'Вы купили (.*) %((%d+) шт.%) у игрока (%w+_%w+) за $(.*)')
+		local item,kolvo,nick,summa = text:match(u8:decode'^Вы купили (.*) %((%d+) шт.%) у игрока (%w+_%w+) за $(.*)')
 			if item and kolvo and nick and summa then
 				sendVkontakteNotification(separator(string.format(u8:decode'[ЦР] %s продал %s (%s шт.) за $%s \nВаш баланс: $%s' , nick, item, kolvo, summa, Money)))
 			end
 		elseif text:match(u8:decode'^(%w+_%w+) купил у вас (.+), вы получили $(.*) от продажи') then
-		local nick,item,summa = text:match(u8:decode'(%w+_%w+) купил у вас (.+), вы получили $(.*) от продажи')
+		local nick,item,summa = text:match(u8:decode'^(%w+_%w+) купил у вас (.+), вы получили $(.*) от продажи')
 			if nick and item and summa then
 				sendVkontakteNotification(separator(string.format(u8:decode'[ЦР] %s купил %s за $%s \nВаш баланс: $%s' , nick, item, summa, Money)))
 			end
@@ -1373,19 +1775,19 @@ function ev.onServerMessage(color, text)
 			sendVkontakteNotification(separator(string.format(u8:decode'[АБ] %s \nВаш баланс: $%s' , text, Money)))
 		end
 	end
-	if text:find(u8:decode'^%[Альянс%](.*)') and not text:find(u8:decode':item(.*):') then
-		local cvet, nick, ider, vivod = text:match(u8:decode'^%[Альянс%] (.*) (%w+_%w+)%[(.*)]:(.*)')
-		if cvet and nick and ider and vivod and colorchat then
-			sampAddChatMessage(intToHex(join_argb(colorchat[3] * 255, colorchat[0] * 255, colorchat[1] * 255, colorchat[2] * 255))..u8:decode'[Альянс] '..cvet..' '..nick..'['..ider..']:{B9C1B8}'..vivod, -1)
+	if text:find(u8:decode'^%{?%x*%}?%[Альянс%]') then
+		local cvet, nick, ider, body = text:match(u8:decode'^%{?%x*%}?%[Альянс%] (.*) (%w+_%w+)%[(.*)]:(.*)')
+		if cvet and nick and ider and body and colorchat then
+			sampAddChatMessage(intToHex(join_argb(colorchat[3] * 255, colorchat[0] * 255, colorchat[1] * 255, colorchat[2] * 255))..u8:decode'[Альянс] '..cvet..' '..nick..'['..ider..']:{B9C1B8}'..body, -1)
+			return false
 		end
-		return false
 	end
-	if text:find(u8:decode'^{......}%[Семья%]') and not text:find(u8:decode':item(.*):') then
-        local cvet, nick, ider, vivod = text:match(u8:decode'^{......}%[Семья%] (.*) (%w+_%w+)%[(.*)]:(.*)')
-        if cvet and nick and ider and vivod and colorchat_fam then
-            sampAddChatMessage(intToHex(join_argb(colorchat_fam[3] * 255, colorchat_fam[0] * 255, colorchat_fam[1] * 255, colorchat_fam[2] * 255))..u8:decode'[Семья] '..cvet..' '..nick..'['..ider..']:{B9C1B8}'..vivod, -1)
+	if text:find(u8:decode'^%{?%x*%}?%[Семья%]') then
+        local cvet, nick, ider, body = text:match(u8:decode'^%{?%x*%}?%[Семья%] (.*) (%w+_%w+)%[(.*)]:(.*)')
+        if cvet and nick and ider and body and colorchat_fam then
+            sampAddChatMessage(intToHex(join_argb(colorchat_fam[3] * 255, colorchat_fam[0] * 255, colorchat_fam[1] * 255, colorchat_fam[2] * 255))..u8:decode'[Семья] '..cvet..' '..nick..'['..ider..']:{B9C1B8}'..body, -1)
+            return false
         end
-        return false
     end
 	if autoCookEnabled[0] and (
 		text:find(u8:decode'[Ошибка] {ffffff}У вас нет сырого мяса оленины!', 1, true)
@@ -1419,12 +1821,15 @@ end
 
 function onReceivePacket(id)
     if id == 32 then
+		real_money = nil
 		sendTelegramNotification(u8:decode'Сервер закрыл соединение.')
 		sendVkontakteNotification(u8:decode'Сервер закрыл соединение.')
 	elseif id == 33 then
+		real_money = nil
 		sendTelegramNotification(u8:decode'Соединение с сервером было утеряно')
 		sendVkontakteNotification(u8:decode'Соединение с сервером было утеряно')
 	elseif id == 36 then
+		real_money = nil
 		sendTelegramNotification(u8:decode'Соединение с сервером было заблокировано')
 		sendVkontakteNotification(u8:decode'Соединение с сервером было заблокировано')
 	end
@@ -1446,6 +1851,7 @@ end
 function main()
     while not isSampAvailable() do wait(0) end
 	loadItemsData()
+	init_arizona_events()
 	if autoupdate_loaded and enable_autoupdate and Update then
         pcall(Update.check, Update.json_url, Update.prefix, Update.url)
     end
@@ -1454,20 +1860,33 @@ function main()
 	while not isSampAvailable() do
        wait(0)
     end
-    lua_thread.create(get_telegram_updates)
+    getLastUpdate()
+    run_supervised('TG', get_telegram_updates)
 	if not doesDirectoryExist(getWorkingDirectory()..'\\MiniHelper') then
         createDirectory(getWorkingDirectory()..'\\MiniHelper')
     end
+    local ds = (require('moonloader').download_status) or {}
     for i, v in ipairs(sounds) do
         local path = getWorkingDirectory() .. '\\MiniHelper\\' .. v['file_name']
+        local is_sound = v['file_name']:match('%.mp3$') ~= nil
         if doesFileExist(path) then
-            local stream = loadAudioStream(path)
-            if stream then
-                table.insert(sound_streams, stream)
+            if is_sound then
+                local stream = loadAudioStream(path)
+                if stream then
+                    table.insert(sound_streams, stream)
+                end
             end
+        else
+            pcall(downloadUrlToFile, v['url'], path, function(id, status)
+                if not is_sound then return end
+                if status ~= ds.STATUS_ENDDOWNLOADDATA and status ~= ds.STATUSEX_ENDDOWNLOAD then return end
+                local stream = loadAudioStream(path)
+                if stream then
+                    table.insert(sound_streams, stream)
+                end
+            end)
         end
     end
-	getLastUpdate()
 	if settings.vkontakte.vk_active and settings.vkontakte.vk_token and settings.vkontakte.vk_token ~= '' and settings.vkontakte.vk_group_id and settings.vkontakte.vk_group_id ~= '' then
 		initVK()
 	end
@@ -1491,8 +1910,12 @@ imgui.OnFrame(function() return WinState[0] end, function(player)
 
     if imgui.BeginChild('Function', imgui.ImVec2(360, 208), true) then
         if tab == 1 then
-            imgui.Text('Добро пожаловать!\n\n\n\n')
-			imgui.Text('Есть идеи для скрипта?\nЖду их здесь:')
+            imgui.Text('Mini Helper ' .. thisScript().version)
+			imgui.TextWrapped('Уведомления в TG и VK, перекраска чата семьи и альянса, звуки покупок')
+			imgui.Text('Баланс и предметы берутся из игры')
+			imgui.Separator()
+			imgui.TextWrapped('Все следующие обновления будут написаны с ИИ.')
+			imgui.Text('Идеи и баги - сюда:')
 			if imgui.Button('ВК', imgui.ImVec2(35, 25) ) then
 				os.execute("start https://vk.com/koktic")
 			end
