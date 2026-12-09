@@ -1,4 +1,4 @@
-script_version("v1.23")
+script_version("v1.24")
 script_name("Mini Helper")
 local tag = "[Mini Helper] "
 
@@ -112,14 +112,19 @@ local function init_arizona_events()
     if not ok or type(mod) ~= 'table' then return end
     arz = mod
     function arz.onArizonaDisplay(packet)
-        if not packet or type(packet.text) ~= 'string' then return end
-        if not packet.text:find('updateMoney', 1, true) then return end
-        local value = parse_money_packet(packet.text)
-        if value then
-            real_money = value
-            if on_money_update then
-                on_money_update(value)
+        local ok, err = pcall(function()
+            if not packet or type(packet.text) ~= 'string' then return end
+            if not packet.text:find('updateMoney', 1, true) then return end
+            local value = parse_money_packet(packet.text)
+            if value then
+                real_money = value
+                if on_money_update then
+                    on_money_update(value)
+                end
             end
+        end)
+        if not ok then
+            print(tag .. '[arz] ' .. tostring(err))
         end
     end
 end
@@ -142,22 +147,6 @@ pcall(function()
         ntf_loaded = true
     end
 end)
-
-local function run_supervised(name, fn, on_fail)
-    lua_thread.create(function()
-        while true do
-            local ok, err = pcall(fn)
-            if not ok then
-                print(tag .. name .. ': ' .. tostring(err))
-                pcall(notifications.error, tag .. name .. ': сбой, перезапуск через 5 сек.', 5000)
-            end
-            if on_fail then
-                pcall(on_fail)
-            end
-            wait(5000)
-        end
-    end)
-end
 
 local tab = 1
 local WinState = new.bool()
@@ -264,8 +253,15 @@ end
 if not settings.main then
     settings.main = { menu = 'mhelp', cr_sound = false, ab_sound = false, volume = 2 }
 end
+if type(settings.main.menu) ~= 'string' or settings.main.menu:gsub('%s', '') == '' then
+    settings.main.menu = 'mhelp'
+end
+settings.main.menu = settings.main.menu:sub(1, 11)
 if not settings.color_chat or type(settings.color_chat) ~= 'table' or #settings.color_chat ~= 4 then
     settings.color_chat = { 1, 0, 0, 1 }
+end
+if not settings.color_chat_fam or type(settings.color_chat_fam) ~= 'table' or #settings.color_chat_fam ~= 4 then
+    settings.color_chat_fam = { 0.32, 0.53, 0.94, 1 }
 end
 
 cached_money_for_current_server = function()
@@ -326,8 +322,8 @@ local function getTelegramProxyUrl()
 end
 
 ---ТГ ЛОКАЛ
-local inputid = new.char[256](u8(settings.telegram.chat_id))
-local inputtoken = new.char[256](u8(settings.telegram.token))
+local inputid = new.char[256](u8(settings.telegram.chat_id or ''))
+local inputtoken = new.char[256](u8(settings.telegram.token or ''))
 local inputproxyhost = new.char[256](u8(settings.telegram.tg_proxy_host or ''))
 local inputproxyport = new.char[16](u8(tostring(settings.telegram.tg_proxy_port or '')))
 local inputproxylogin = new.char[256](u8(settings.telegram.tg_proxy_login or ''))
@@ -359,9 +355,9 @@ local function fill_imgui_char_buf(buf, maxlen, text)
 end
 
 ---ВК ЛОКАЛ
-local vkinputid = new.char[256](u8(settings.vkontakte.vk_chat_id))
-local vkgroupid = new.char[256](u8(settings.vkontakte.vk_group_id))
-local vkinputtoken = new.char[256](u8(settings.vkontakte.vk_token))
+local vkinputid = new.char[256](u8(settings.vkontakte.vk_chat_id or ''))
+local vkgroupid = new.char[256](u8(settings.vkontakte.vk_group_id or ''))
+local vkinputtoken = new.char[512](u8(settings.vkontakte.vk_token or ''))
 local vkontakte_rabota = new.bool(settings.vkontakte.vk_active)
 local vkontakte_fam = new.bool(settings.vkontakte.vk_fam)
 local vkontakte_arenda = new.bool(settings.vkontakte.vk_arenda)
@@ -387,7 +383,7 @@ local colorchat_fam = imgui.new.float[4](settings.color_chat_fam)
 local menu = new.char[12](settings.main.menu)
 local cr_sound = new.bool(settings.main.cr_sound == true)
 local ab_sound = new.bool(settings.main.ab_sound == true)
-local volume = imgui.new.int(settings.main.volume)
+local volume = imgui.new.int(math.floor(tonumber(settings.main.volume) or 2))
 
 --ЗВУКИ
 local as_action = require('moonloader').audiostream_state
@@ -704,12 +700,26 @@ function threadHandle(runner, url, args, resolve, reject, proxy, fallback_direct
 		reject(tostring(t))
 		return
 	end
-	local r = t:get(0)
-	while not r do
-		r = t:get(0)
+	local r
+	while true do
+		local got, value = pcall(t.get, t, 0)
+		if not got then
+			reject(tostring(value))
+			pcall(t.cancel, t, 0)
+			return
+		end
+		if value then
+			r = value
+			break
+		end
 		wait(0)
 	end
-    local status = t:status()
+    local ok_status, status = pcall(t.status, t)
+    if not ok_status then
+        reject(tostring(status))
+        pcall(t.cancel, t, 0)
+        return
+    end
     if status == 'completed' then
         local ok, result = r[1], r[2]
         if ok then resolve(result) else reject(result) end
@@ -718,7 +728,7 @@ function threadHandle(runner, url, args, resolve, reject, proxy, fallback_direct
     else
         reject(tostring(status or 'effil thread'))
     end
-    t:cancel(0)
+    pcall(t.cancel, t, 0)
 end
 
 function async_http_request(url, args, resolve, reject)
@@ -1053,8 +1063,13 @@ function get_telegram_updates()
             end, px, dfb)
         end
     end
+    local last_error_at, last_error_text = 0, nil
     local reject = function(err)
-        print(tag .. u8:decode'[TG] getUpdates: ' .. tostring(err))
+        local text_err = tostring(err)
+        local now = os.clock()
+        if text_err == last_error_text and now - last_error_at < 60 then return end
+        last_error_at, last_error_text = now, text_err
+        print(tag .. u8:decode'[TG] getUpdates: ' .. text_err)
     end
     local args = ''
     while true do
@@ -1242,12 +1257,26 @@ function threadHandle1(runner, url, args, resolve, reject)
 		reject(tostring(t))
 		return
 	end
-	local r = t:get(0)
-	while not r do
-		r = t:get(0)
+	local r
+	while true do
+		local got, value = pcall(t.get, t, 0)
+		if not got then
+			reject(tostring(value))
+			pcall(t.cancel, t, 0)
+			return
+		end
+		if value then
+			r = value
+			break
+		end
 		wait(0)
 	end
-    local status = t:status()
+    local ok_status, status = pcall(t.status, t)
+    if not ok_status then
+        reject(tostring(status))
+        pcall(t.cancel, t, 0)
+        return
+    end
     if status == 'completed' then
         local ok, result = r[1], r[2]
         if ok then resolve(result) else reject(result) end
@@ -1256,7 +1285,7 @@ function threadHandle1(runner, url, args, resolve, reject)
     else
         reject(tostring(status or 'effil thread'))
     end
-    t:cancel(0)
+    pcall(t.cancel, t, 0)
 end
 
 function async_http_request1(url, args, resolve, reject)
@@ -1450,11 +1479,8 @@ function initVK()
             vk_server = data.response.server
             vk_key = data.response.key
             vk_ts = tostring(data.response.ts)
+            lua_thread.create(get_vkontakte_updates)
             lua_thread.create(vk_process_pending_messages)
-            run_supervised('VK', get_vkontakte_updates, function()
-                vk_server, vk_key, vk_ts = nil, nil, nil
-                getLongPollServerVK()
-            end)
         else
             if data and data.error then
                 local errmsg = data.error.error_msg or tostring(data.error)
@@ -1508,7 +1534,7 @@ function processing_vkontakte_messages(message)
     local _, Id = sampGetPlayerIdByCharHandle(PLAYER_PED)
     if not Id then return end
     local Money = money_display(getPlayerMoney())
-    local Name = sampGetPlayerNickname(Id)
+    local Name = sampGetPlayerNickname(Id) or '—'
     local ping = sampGetPlayerPing(Id)
     local Lvl = sampGetPlayerScore(Id)
     local connect = sampGetGamestate()
@@ -1619,25 +1645,25 @@ function get_vkontakte_updates()
 end
 
 -- События сервера
-function ev.onServerMessage(color, text)
+local function on_server_message(color, text)
 	text = text:gsub(':[Cc][Aa][Ss][Hh]:', '$')
 	text = text:gsub('^%[%d+%]%s*', '')
 	local Money = money_display(getPlayerMoney())
 	local Id = select(2, sampGetPlayerIdByCharHandle(PLAYER_PED))
-	local Name = sampGetPlayerNickname(Id)
+	local Name = Id and sampGetPlayerNickname(Id)
 	if settings.telegram.tg_upom then
-		if text:find(u8:decode'@'..Id..' ') then
+		if Id and text:find(u8:decode'@'..Id..' ') then
 			sendTelegramNotification(u8:decode"[Упоминание]\n" ..text)
 		end
-		if text:find(u8:decode'@'..Name..' ') then
+		if Name and text:find(u8:decode'@'..Name..' ') then
 			sendTelegramNotification(u8:decode"[Упоминание]\n" ..text)
 		end
 	end
 	if settings.vkontakte.vk_upom then
-		if text:find(u8:decode'@'..Id..' ') then
+		if Id and text:find(u8:decode'@'..Id..' ') then
 			sendVkontakteNotification(u8:decode"[Упоминание]\n" ..text)
 		end
-		if text:find(u8:decode'@'..Name..' ') then
+		if Name and text:find(u8:decode'@'..Name..' ') then
 			sendVkontakteNotification(u8:decode"[Упоминание]\n" ..text)
 		end
 	end
@@ -1810,6 +1836,15 @@ function ev.onServerMessage(color, text)
 	end
 end
 
+function ev.onServerMessage(color, text)
+	local ok, result = pcall(on_server_message, color, text)
+	if not ok then
+		print(tag .. '[chat] ' .. tostring(result))
+		return
+	end
+	return result
+end
+
 function sampev.onShowDialog(id, style, title, btn1, btn2, text)
     if autoCookEnabled[0] and id == 9081 then
         lua_thread.create(function()
@@ -1819,7 +1854,7 @@ function sampev.onShowDialog(id, style, title, btn1, btn2, text)
     end
 end
 
-function onReceivePacket(id)
+local function on_receive_packet(id)
     if id == 32 then
 		real_money = nil
 		sendTelegramNotification(u8:decode'Сервер закрыл соединение.')
@@ -1832,6 +1867,13 @@ function onReceivePacket(id)
 		real_money = nil
 		sendTelegramNotification(u8:decode'Соединение с сервером было заблокировано')
 		sendVkontakteNotification(u8:decode'Соединение с сервером было заблокировано')
+	end
+end
+
+function onReceivePacket(id)
+	local ok, err = pcall(on_receive_packet, id)
+	if not ok then
+		print(tag .. '[packet] ' .. tostring(err))
 	end
 end
 
@@ -1861,7 +1903,7 @@ function main()
        wait(0)
     end
     getLastUpdate()
-    run_supervised('TG', get_telegram_updates)
+    lua_thread.create(get_telegram_updates)
 	if not doesDirectoryExist(getWorkingDirectory()..'\\MiniHelper') then
         createDirectory(getWorkingDirectory()..'\\MiniHelper')
     end
@@ -2097,7 +2139,7 @@ imgui.OnFrame(function() return WinState[0] end, function(player)
 						imgui.Text('peer_id: куда слать уведомления. Должен совпадать с твоим id ВК в ЛС с сообществом — тогда команды обрабатываются только от тебя.')
 						imgui.EndTooltip()
 					end
-					imgui.SetNextItemWidth(234)if imgui.InputTextWithHint('##TOKEN', 'TOKEN', vkinputtoken, 256) then end imgui.SameLine() imgui.Text('Token сообщества')
+					imgui.SetNextItemWidth(234)if imgui.InputTextWithHint('##TOKEN', 'TOKEN', vkinputtoken, 512) then end imgui.SameLine() imgui.Text('Token сообщества')
 					if imgui.IsItemHovered() then
 						imgui.BeginTooltip()
 						imgui.Text('Группа → Управление → Дополнительно → Работа с API → Ключи (права: доступ к сообщениям)')
