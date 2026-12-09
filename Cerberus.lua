@@ -1,4 +1,4 @@
-script_version("v1.22")
+script_version("v1.23")
 script_name("Mini Helper")
 local tag = "[Mini Helper] "
 
@@ -754,7 +754,7 @@ end
 
 function get_telegram_site_relay_url()
     if settings.telegram and settings.telegram.tg_use_server_config then
-        return TG_RELAY_URL
+        return type(TG_RELAY_URL) == 'string' and TG_RELAY_URL or ''
     end
     return ''
 end
@@ -773,7 +773,7 @@ function apply_telegram_site_relay(direct_url, orig_args)
     if type(direct_url) ~= 'string' or not direct_url:find('^https://api%.telegram%.org/') then
         return direct_url, orig_args, nil
     end
-    local relay = get_telegram_site_relay_url()
+    local relay = get_telegram_site_relay_url() or ''
     if relay == '' then
         -- Без «Сервер» раньше был только прямой api.telegram.org → при TLS «wrong version number» не было второго маршрута.
         -- Зашитый TG_RELAY_URL (GAS) используем так же, как при включённом сервере: прямой первый, hex GET/POST второй.
