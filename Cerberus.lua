@@ -1,4 +1,4 @@
-script_version("v1.24")
+script_version("v1.25")
 script_name("Mini Helper")
 local tag = "[Mini Helper] "
 
@@ -695,31 +695,17 @@ function requestRunner()
 end
 
 function threadHandle(runner, url, args, resolve, reject, proxy, fallback_direct)
-	local launched, t = pcall(runner, url, args, proxy, fallback_direct)
-	if not launched or not t then
-		reject(tostring(t))
+	if not runner then
+		reject('effil thread not created')
 		return
 	end
-	local r
-	while true do
-		local got, value = pcall(t.get, t, 0)
-		if not got then
-			reject(tostring(value))
-			pcall(t.cancel, t, 0)
-			return
-		end
-		if value then
-			r = value
-			break
-		end
-		wait(0)
+	local t = runner(url, args, proxy, fallback_direct)
+	local r = t:get(0)
+	while not r do
+		r = t:get(0)
+		wait(50)
 	end
-    local ok_status, status = pcall(t.status, t)
-    if not ok_status then
-        reject(tostring(status))
-        pcall(t.cancel, t, 0)
-        return
-    end
+    local status = t:status()
     if status == 'completed' then
         local ok, result = r[1], r[2]
         if ok then resolve(result) else reject(result) end
@@ -728,16 +714,16 @@ function threadHandle(runner, url, args, resolve, reject, proxy, fallback_direct
     else
         reject(tostring(status or 'effil thread'))
     end
-    pcall(t.cancel, t, 0)
+    t:cancel(0)
 end
 
 function async_http_request(url, args, resolve, reject)
-    local runner = requestRunner()
     if not reject then
         reject = function(err)
             print(tag .. '[TG] ' .. tostring(err))
         end
     end
+    local runner = requestRunner()
     local req_url, req_args, fb = apply_telegram_site_relay(url, args)
     local proxy = getTelegramProxyUrl()
     if not req_url:find('^https://api%.telegram%.org/', 1) and get_telegram_site_relay_url() ~= '' then
@@ -1034,6 +1020,8 @@ local function isAuthorizedTelegramUser(msg)
     return true
 end
 
+local tg_fail_streak = 0
+
 function get_telegram_updates()
     -- getLastUpdate идёт в отдельном потоке с таймаутом HTTP до ~140 с (relay Google);
     -- раньше ждали только 40 с → ложное «не ответил» и старт опроса пока запрос ещё висит.
@@ -1065,6 +1053,7 @@ function get_telegram_updates()
     end
     local last_error_at, last_error_text = 0, nil
     local reject = function(err)
+        tg_fail_streak = tg_fail_streak + 1
         local text_err = tostring(err)
         local now = os.clock()
         if text_err == last_error_text and now - last_error_at < 60 then return end
@@ -1073,7 +1062,6 @@ function get_telegram_updates()
     end
     local args = ''
     while true do
-        -- Новый effil.thread на каждый long poll: повторный вызов после cancel() одного runner ломает опрос.
         local runner = requestRunner()
         local offset = (updateid ~= nil) and (updateid + 1) or 1
         local tok_gu = tostring(settings.telegram.token or ''):gsub('%s+', '')
@@ -1090,7 +1078,11 @@ function get_telegram_updates()
             end
             threadHandle(runner, req_url, req_args, processing_telegram_messages, reject, proxy, fb)
         end
-        wait(0)
+        local delay = 200
+        if tg_fail_streak > 0 then
+            delay = math.min(5000, 500 * tg_fail_streak)
+        end
+        wait(delay)
     end
 end
 
@@ -1113,6 +1105,7 @@ function processing_telegram_messages(result, arg)
         end
         return
     end
+    tg_fail_streak = 0
     local batch = {}
     if type(list) == 'table' then
         for _, rt in pairs(list) do
@@ -1252,31 +1245,17 @@ function requestRunner1()
 end
 
 function threadHandle1(runner, url, args, resolve, reject)
-	local launched, t = pcall(runner, url, args)
-	if not launched or not t then
-		reject(tostring(t))
+	if not runner then
+		reject('effil thread not created')
 		return
 	end
-	local r
-	while true do
-		local got, value = pcall(t.get, t, 0)
-		if not got then
-			reject(tostring(value))
-			pcall(t.cancel, t, 0)
-			return
-		end
-		if value then
-			r = value
-			break
-		end
-		wait(0)
+	local t = runner(url, args)
+	local r = t:get(0)
+	while not r do
+		r = t:get(0)
+		wait(50)
 	end
-    local ok_status, status = pcall(t.status, t)
-    if not ok_status then
-        reject(tostring(status))
-        pcall(t.cancel, t, 0)
-        return
-    end
+    local status = t:status()
     if status == 'completed' then
         local ok, result = r[1], r[2]
         if ok then resolve(result) else reject(result) end
@@ -1285,12 +1264,12 @@ function threadHandle1(runner, url, args, resolve, reject)
     else
         reject(tostring(status or 'effil thread'))
     end
-    pcall(t.cancel, t, 0)
+    t:cancel(0)
 end
 
 function async_http_request1(url, args, resolve, reject)
-    local runner = requestRunner1()
     if not reject then reject = function() end end
+    local runner = requestRunner1()
     lua_thread.create(function()
         threadHandle1(runner, url, args, resolve, reject)
     end)
@@ -1640,7 +1619,7 @@ function get_vkontakte_updates()
                 ::skip_update::
             end
         end, function() end)
-        wait(0)
+        wait(200)
     end
 end
 
