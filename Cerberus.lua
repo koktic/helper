@@ -1,4 +1,4 @@
-script_version("v1.25")
+script_version("v1.26")
 script_name("Mini Helper")
 local tag = "[Mini Helper] "
 
@@ -66,6 +66,19 @@ end
 local effil = require 'effil'
 local ffi = require 'ffi'
 local ev = require 'samp.events'
+
+local tg_offline = false
+local vk_offline = false
+
+local function is_network_error(err)
+    local e = tostring(err):lower()
+    for _, w in ipairs({ 'timeout', 'timed out', 'closed', 'reset', 'refused', 'network',
+        'socket', 'broken pipe', 'unreachable', 'canceled', 'ssl', 'tls', 'handshake',
+        'connection', 'host not found' }) do
+        if e:find(w, 1, true) then return true end
+    end
+    return false
+end
 
 local function parse_money_packet(text)
     local pos = text:find('oney', 1, true)
@@ -938,7 +951,7 @@ local function replaceItemCodes(text)
 end
 
 function sendTelegramNotification(msg, keyboard)
-    if not settings.telegram.tg_active then
+    if not settings.telegram.tg_active or tg_offline then
         return
     end
     local tok = tostring(settings.telegram.token or ''):gsub('%s+', '')
@@ -960,6 +973,7 @@ function sendTelegramNotification(msg, keyboard)
 
     async_http_request('https://api.telegram.org/bot' .. tok .. '/sendMessage?chat_id=' .. chat_id_enc .. '&reply_markup=' .. reply_markup_enc .. '&text='..msg, '', function(result)
     end, function(err)
+        if is_network_error(err) then tg_offline = true end
         telegramLog(tostring(err), true)
     end)
 end
@@ -983,6 +997,7 @@ local function sendTelegramMessageTo(chat_id, msg, keyboard)
     local tok2 = tostring(settings.telegram.token or ''):gsub('%s+', '')
     async_http_request('https://api.telegram.org/bot' .. tok2 .. '/sendMessage?chat_id=' .. chat_id_enc .. '&reply_markup=' .. reply_markup_enc .. '&text=' .. msg, '', function(result)
     end, function(err)
+        if is_network_error(err) then tg_offline = true end
         telegramLog(tostring(err), true)
     end)
 end
@@ -1020,9 +1035,8 @@ local function isAuthorizedTelegramUser(msg)
     return true
 end
 
-local tg_fail_streak = 0
-
 function get_telegram_updates()
+    if tg_offline then return end
     -- getLastUpdate идёт в отдельном потоке с таймаутом HTTP до ~140 с (relay Google);
     -- раньше ждали только 40 с → ложное «не ответил» и старт опроса пока запрос ещё висит.
     local wait_init = 0
@@ -1051,17 +1065,14 @@ function get_telegram_updates()
             end, px, dfb)
         end
     end
-    local last_error_at, last_error_text = 0, nil
     local reject = function(err)
-        tg_fail_streak = tg_fail_streak + 1
-        local text_err = tostring(err)
-        local now = os.clock()
-        if text_err == last_error_text and now - last_error_at < 60 then return end
-        last_error_at, last_error_text = now, text_err
-        print(tag .. u8:decode'[TG] getUpdates: ' .. text_err)
+        if not is_network_error(err) then return end
+        if tg_offline then return end
+        tg_offline = true
+        print(tag .. u8:decode'[TG] соединения нет, опрос остановлен: ' .. tostring(err))
     end
     local args = ''
-    while true do
+    while not tg_offline do
         local runner = requestRunner()
         local offset = (updateid ~= nil) and (updateid + 1) or 1
         local tok_gu = tostring(settings.telegram.token or ''):gsub('%s+', '')
@@ -1078,11 +1089,7 @@ function get_telegram_updates()
             end
             threadHandle(runner, req_url, req_args, processing_telegram_messages, reject, proxy, fb)
         end
-        local delay = 200
-        if tg_fail_streak > 0 then
-            delay = math.min(5000, 500 * tg_fail_streak)
-        end
-        wait(delay)
+        wait(200)
     end
 end
 
@@ -1105,7 +1112,6 @@ function processing_telegram_messages(result, arg)
         end
         return
     end
-    tg_fail_streak = 0
     local batch = {}
     if type(list) == 'table' then
         for _, rt in pairs(list) do
@@ -1227,7 +1233,8 @@ function getLastUpdate()
             updateid = 0
         end
     end, function(err)
-        print(tag .. u8:decode'[TG] getLastUpdate: ' .. tostring(err))
+        if is_network_error(err) then tg_offline = true end
+        print(tag .. u8:decode'[TG] соединения нет, опрос не запускаю: ' .. tostring(err))
         updateid = 0
     end)
 end
@@ -1340,7 +1347,7 @@ local VK_KEYBOARD_MAIN = '{"one_time":false,"inline":false,"buttons":[[{"action"
 local VK_KEYBOARD_CANCEL = '{"one_time":false,"inline":false,"buttons":[[{"action":{"type":"text","label":"❌Отмена"},"color":"negative"}]]}'
 
 function sendVkontakteNotification(msg, keyboard)
-    if not settings.vkontakte or not settings.vkontakte.vk_active then
+    if not settings.vkontakte or not settings.vkontakte.vk_active or vk_offline then
         return
     end
     if not settings.vkontakte.vk_token or settings.vkontakte.vk_token == '' then return end
@@ -1565,12 +1572,20 @@ function processing_vkontakte_messages(message)
 end
 
 function get_vkontakte_updates()
+    if vk_offline then return end
     while not vk_server or not vk_key or not vk_ts do wait(1) end
 
-    while true do
+    local reject = function(err)
+        if not is_network_error(err) then return end
+        if vk_offline then return end
+        vk_offline = true
+        print(tag .. u8:decode'[VK] соединения нет, опрос остановлен: ' .. tostring(err))
+    end
+
+    while not vk_offline do
         local runner = requestRunner1()
         local host = (vk_server and vk_server:match('^https?://')) and vk_server or ('https://' .. tostring(vk_server))
-        local url = host .. (host:find('?') and '&' or '?') .. 'act=a_check&key=' .. vk_key .. '&ts=' .. vk_ts .. '&wait=3'
+        local url = host .. (host:find('?') and '&' or '?') .. 'act=a_check&key=' .. vk_key .. '&ts=' .. vk_ts .. '&wait=25'
         threadHandle1(runner, url, '', function(result)
             if not result or result == '' then return end
             local ok, data = pcall(decodeJson, result)
@@ -1618,7 +1633,7 @@ function get_vkontakte_updates()
                 end
                 ::skip_update::
             end
-        end, function() end)
+        end, reject)
         wait(200)
     end
 end
